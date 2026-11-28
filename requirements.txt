@@ -1,3 +1,2 @@
-# The starter uses only the standard library. Add what you need, e.g.:
-# sentence-transformers
-# numpy
+pydantic>=2.0.0
+requests

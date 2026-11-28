@@ -1,0 +1,1 @@
+# Session 1: Architecture setup, memory_core implementation, and test suite verification.
