@@ -65,10 +65,21 @@ Query -> [BM25 Lexical Search]          \
 - **Zero Consumption of LLM API Budget**:
   - Both BM25 search, local embedding (`fastembed`), RRF, and local reranking run **100% locally on CPU in Python**.
   - They consume **0 calls** against the competition proxy's LLM budget (complies with RULES.md section 5: local models do not count toward LLM limits).
-- **Token Budget Protection**:
+- **Token Budget Protection & Tunable Thresholds**:
   - The combination of RRF + Reranking ensures only the most salient facts are fed to the LLM.
+  - Configurable via environment variables:
+    - `MEMORY_TOP_K` (default `8`): Dictates the maximum number of facts selected for LLM synthesis.
+    - `MEMORY_SIMILARITY_THRESHOLD` (default `0.1`): Sets semantic inclusion threshold.
   - Keeps `/answer` prompt size under **1,500 input tokens** (the proxy limit is 4,000 tokens).
   - Preserves the strict **1-call LLM pattern** for answering.
+
+## 6. Scaling & Real-World Production Architecture
+- **Handling Emojis & Non-ASCII Tokens**:
+  - Full-text indexing employs SQLite FTS5 `porter unicode61` tokenizer to safely index multilingual and emoji strings without crash or token index corruption.
+  - Non-ASCII characters cost 1 token per character under proxy estimation rules; redundant reaction emojis are compacted during summarization to protect token budgets.
+- **Store Expansion for Exponential Growth (User Sharding)**:
+  - **Database-per-User (Edge / Multi-Tenant Mode)**: In production, allocating each user their own isolated SQLite file (`memory_{user_id}.sqlite3`) ensures zero lock contention, zero noisy-neighbor degradation, instant query latencies, and trivial compliance with data privacy / GDPR deletions.
+  - **Horizontal Table Partitioning (Distributed Mode)**: On Postgres/pgvector, tables are partitioned via `PARTITION BY HASH(user_id)` with temporal ranges, keeping active indexes hot in RAM.
 
 ## 6. How a Fact Changes
 - When an update arrives:

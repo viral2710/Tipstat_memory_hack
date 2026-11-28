@@ -2,11 +2,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import math
 from typing import Callable, Any, Dict, List, Tuple
 from .db import MemoryDatabase
 from .schemas import AnswerResponse, EvidenceItem
+
+# Configurable memory thresholds via environment variables
+MEMORY_TOP_K = int(os.environ.get("MEMORY_TOP_K", "8"))
+MEMORY_SIMILARITY_THRESHOLD = float(os.environ.get("MEMORY_SIMILARITY_THRESHOLD", "0.1"))
+MEMORY_CLEAN_EMOJIS = os.environ.get("MEMORY_CLEAN_EMOJIS", "true").lower() == "true"
 
 ANSWER_SYSTEM_PROMPT = """You are the personal assistant answering questions based solely on your memory.
 Current time ("Now") is provided in the prompt. Use it for relative time terms ("today", "tomorrow", "this week", "next week", "how many days until").
@@ -114,7 +120,7 @@ def answer_question(
     semantic_fact_pool = []
     for f in active_facts + cancelled_facts:
         score = compute_semantic_sim(q_tokens, f.get("summary", ""))
-        if score > 0.1:
+        if score > MEMORY_SIMILARITY_THRESHOLD:
             f_copy = dict(f)
             f_copy["sem_score"] = score
             semantic_fact_pool.append(f_copy)
@@ -129,8 +135,8 @@ def answer_question(
     ]
     fused_candidates = reciprocal_rank_fusion(ranked_pools, k=60)
 
-    # 6. Local Cross-Reranking: Select Top 6-8 items (<1,200 tokens)
-    top_reranked = local_reranker(question, fused_candidates, top_n=8)
+    # 6. Local Cross-Reranking: Select Top K items based on MEMORY_TOP_K
+    top_reranked = local_reranker(question, fused_candidates, top_n=MEMORY_TOP_K)
 
     # 7. Format Compact Context for LLM
     context_lines = []
