@@ -50,6 +50,8 @@ class MemoryDatabase:
                 fact_type TEXT NOT NULL,
                 summary TEXT NOT NULL,
                 context_or_reason TEXT,
+                location TEXT,
+                out_of_town INTEGER DEFAULT 0,
                 importance TEXT DEFAULT 'MEDIUM',
                 date_referenced TEXT,
                 speaker TEXT DEFAULT 'user',
@@ -64,6 +66,13 @@ class MemoryDatabase:
                 FOREIGN KEY(caused_by_fact_id) REFERENCES facts(id)
             );
         """)
+        # Auto-migrate table if older schema exists
+        cols = [r[1] for r in cur.execute("PRAGMA table_info(facts)").fetchall()]
+        if "location" not in cols:
+            cur.execute("ALTER TABLE facts ADD COLUMN location TEXT;")
+        if "out_of_town" not in cols:
+            cur.execute("ALTER TABLE facts ADD COLUMN out_of_town INTEGER DEFAULT 0;")
+
         cur.execute("CREATE INDEX IF NOT EXISTS idx_facts_status ON facts(status);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_facts_entity ON facts(entity);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_facts_parent ON facts(parent_fact_id);")
@@ -95,6 +104,8 @@ class MemoryDatabase:
         source_message_id: str,
         created_at_ts: str,
         context_or_reason: str | None = None,
+        location: str | None = None,
+        out_of_town: bool = False,
         importance: str = "MEDIUM",
         date_referenced: str | None = None,
         speaker: str = "user",
@@ -107,12 +118,12 @@ class MemoryDatabase:
         cur = self.conn.cursor()
         cur.execute("""
             INSERT INTO facts (
-                entity, fact_type, summary, context_or_reason, importance,
+                entity, fact_type, summary, context_or_reason, location, out_of_town, importance,
                 date_referenced, speaker, source_message_id, created_at_ts, status,
                 cancellation_reason, superseded_by, parent_fact_id, caused_by_fact_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            entity, fact_type, summary, context_or_reason, importance,
+            entity, fact_type, summary, context_or_reason, location, 1 if out_of_town else 0, importance,
             date_referenced, speaker, source_message_id, created_at_ts, status,
             cancellation_reason, superseded_by, parent_fact_id, caused_by_fact_id
         ))
@@ -174,15 +185,16 @@ class MemoryDatabase:
         cur = self.conn.cursor()
         for kw in keywords:
             kw_clean = kw.strip().lower()
-            if not kw_clean:
+            if not kw_clean or len(kw_clean) < 3:
                 continue
+            # Match strictly on entity or exact word boundary to prevent accidental collateral cancellations
             cur.execute("""
                 UPDATE facts 
                 SET status = 'CANCELLED', cancellation_reason = ?
                 WHERE status = 'ACTIVE' AND (
                     lower(entity) LIKE ? OR lower(summary) LIKE ?
                 )
-            """, (reason, f"%{kw_clean}%", f"%{kw_clean}%"))
+            """, (reason, f"%{kw_clean}%", f"% {kw_clean} %"))
             count += cur.rowcount
         self.conn.commit()
         return count
@@ -210,7 +222,7 @@ class MemoryDatabase:
         """Fetch all currently active facts (excluding FORGOTTEN / SUPERSEDED / CANCELLED)."""
         cur = self.conn.cursor()
         cur.execute("""
-            SELECT id, entity, fact_type, summary, context_or_reason, importance,
+            SELECT id, entity, fact_type, summary, context_or_reason, location, out_of_town, importance,
                    date_referenced, speaker, source_message_id, created_at_ts, status
             FROM facts
             WHERE status = 'ACTIVE'
@@ -229,14 +241,23 @@ class MemoryDatabase:
         """)
         return [dict(row) for row in cur.fetchall()]
 
-    def search_messages(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
-        """FTS5 full text search over raw messages, ignoring syntax errors."""
+    def search_messages(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """FTS5 full text search over raw messages with robust tokenization."""
         cur = self.conn.cursor()
-        # Clean query for FTS5 (remove special characters like quotes and colons)
-        safe_words = [w for w in query.replace('"', ' ').replace("'", " ").replace(":", " ").split() if len(w) > 2]
+        # Clean query for FTS5 (split hyphens, colons, punctuation into words)
+        clean_text = query.replace("-", " ").replace(":", " ").replace('"', " ").replace("'", " ").replace("?", " ").replace("!", " ")
+        words = clean_text.split()
+        
+        # Keep words longer than 2 chars OR recognized 2-letter uppercase acronyms like PR, DM, CI, B2, B1
+        safe_words = [
+            w for w in words 
+            if len(w) > 2 or w.upper() in {"PR", "DM", "CI", "B1", "B2", "6E"}
+        ]
         if not safe_words:
             return []
-        fts_query = " OR ".join(safe_words[:8])
+
+        # Join with OR across all valid query words
+        fts_query = " OR ".join(safe_words[:16])
         try:
             cur.execute("""
                 SELECT m.id, m.ts, m.type, m.source, m.summary_text
@@ -248,6 +269,18 @@ class MemoryDatabase:
             return [dict(row) for row in cur.fetchall()]
         except Exception:
             return []
+
+    def get_inbound_dms(self, limit: int = 10) -> List[Dict[str, Any]]:
+        """Fetch direct messages sent to the user (@arjun)."""
+        cur = self.conn.cursor()
+        cur.execute("""
+            SELECT id, ts, type, source, summary_text
+            FROM messages
+            WHERE summary_text LIKE '%channel=@arjun%' OR summary_text LIKE '%to=@arjun%' OR summary_text LIKE '%"to": "@arjun"%'
+            ORDER BY ts DESC
+            LIMIT ?
+        """, (limit,))
+        return [dict(row) for row in cur.fetchall()]
 
     def get_message_by_id(self, msg_id: str) -> Optional[Dict[str, Any]]:
         cur = self.conn.cursor()

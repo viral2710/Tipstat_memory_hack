@@ -11,19 +11,42 @@ from memory_core.ingest import process_incoming_message
 from memory_core.retrieve import answer_question
 from memory_core.agent import execute_agent_job
 
-BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
-API_KEY = os.environ.get("OPENAI_API_KEY", "")
+# Local convenience: read KEY=VALUE lines from .env (never overrides variables already set,
+# so the evaluation's OPENAI_BASE_URL always wins). .env is git-ignored - never commit it.
+if os.path.exists(".env"):
+    for _line in open(".env", encoding="utf-8"):
+        _k, _sep, _v = _line.strip().partition("=")
+        if _sep and _k and not _k.startswith("#"):
+            os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
+
+BASE_URL = (
+    os.environ.get("OPENAI_BASE_URL") 
+    or os.environ.get("OPENROUTER_BASE_URL") 
+    or "https://openrouter.ai/api/v1"
+).rstrip("/")
+API_KEY = (
+    os.environ.get("OPENAI_API_KEY") 
+    or os.environ.get("OPENROUTER_API_KEY") 
+    or ""
+)
 MODEL = os.environ.get("MODEL", "deepseek/deepseek-v4.1-flash")
 
 
 def llm(messages, max_tokens: int = 500, temperature: float = 0.2) -> str:
     """One chat completion through the allowed model. Do not call any other provider."""
+    body = {
+        "model": MODEL,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "reasoning": {"effort": "none"}
+    }
     req = urllib.request.Request(
         f"{BASE_URL}/chat/completions",
-        data=json.dumps({"model": MODEL, "messages": messages,
-                         "max_tokens": max_tokens, "temperature": temperature}).encode(),
+        data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {API_KEY}"},
-        method="POST")
+        method="POST"
+    )
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read())["choices"][0]["message"]["content"] or ""
 

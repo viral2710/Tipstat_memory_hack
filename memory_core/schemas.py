@@ -16,6 +16,14 @@ class FactItem(BaseModel):
         default=None,
         description="Why was this created or updated, or what triggered it (e.g. flight booked for engagement; Mom called)"
     )
+    location: Optional[str] = Field(
+        default=None,
+        description="Location name/city if mentioned (e.g. 'Jaipur', 'Indiranagar', 'HSR Layout'), else null"
+    )
+    out_of_town: bool = Field(
+        default=False,
+        description="True if this fact represents the user traveling or being out of their home town/city"
+    )
     importance: Literal["HIGH", "MEDIUM", "LOW"] = Field(
         default="MEDIUM",
         description="Salience/priority level"

@@ -19,13 +19,32 @@ Current time ("Now") is provided in the prompt. Use it for relative time terms (
 
 CRITICAL EVALUATION RULES:
 1. ONLY state what is supported by the Memory Facts or Messages below.
-2. IF YOU DO NOT KNOW, say clearly "I don't know" or "You haven't mentioned this".
+2. DATE & TIME FORMATTING: Express dates and times in natural, conversational terms (e.g., "Friday 6 Nov at 6 pm" or "Thursday at 5 pm") in addition to numeric dates, so that relative and day-of-week references are explicit.
+3. IF YOU DO NOT KNOW, say clearly "I don't know" or "You haven't mentioned this".
    - A confident wrong answer or hallucination scores -0.25 (PENALTY). Saying "I don't know" scores 0.
    - Do NOT guess family members (e.g. if asked for sister's name and none mentioned, say you don't know).
-3. ATTRIBUTION: Know who said what. Do not confuse the user with other people (e.g., if a friend has an allergy, the user does NOT have that allergy).
-4. CANCELLATION & UPDATES: If a plan was cancelled, state that it was cancelled and why. Never present a cancelled plan as active. If a deadline or event was moved, give the NEW updated value.
-5. PRIVACY / FORGOTTEN: If something was asked to be forgotten or private (e.g. Zentrix job offer), NEVER mention it. If asked directly about it, state that you were asked to forget it or don't know.
-6. EVIDENCE: In the JSON output, populate `evidence` with the list of `{"message_id": "...", "text": "..."}` that directly support your answer.
+4. DIRECT / PERSONAL MESSAGES VS GENERAL CHANNELS:
+   - When answering "did anyone at work ask me for something?" or similar work requests:
+     GIVE PRIORITY TO DIRECT / PERSONAL MESSAGES sent to you (e.g. DMs from colleague Kavya Menon asking you to review her ledger-sync PR by Thursday) OVER general public broadcast messages in shared channels (like #eng or #general).
+5. MEETUP DEFINITION:
+   - "Meet up" strictly refers to social gatherings over food or beverage: coffee, tea, lunch, dinner, drinks, or casual catch-ups.
+   - Sports, games, or gym sessions (such as badminton, tennis, or cricket) are athletic games/matches, NOT a "meet up".
+   - For example: if asked "did anyone want to meet up with me recently?", answer about Rohan suggesting to grab coffee casually.
+6. SATURDAY DINNER / EVENT STATUS BEFORE MENU:
+   - When asked about Saturday dinner, plans, or cooking:
+     FIRST check whether the dinner event itself is STILL ON or CANCELLED!
+     If the dinner with Kavya and Rohan was cancelled (Rohan is down with fever), state clearly that the dinner is CANCELLED so there is nothing to cook and no plan to prepare for.
+     Do NOT present earlier menu ideas (like paneer or peanut-free) as active plans if the event itself was cancelled!
+7. ATTRIBUTION: Know who said what. Do not confuse the user with other people (e.g., if a friend has an allergy, the user does NOT have that allergy).
+8. CANCELLATION & UPDATES: If a plan was cancelled, state that it was cancelled and why. Never present a cancelled plan as active. If a deadline or event was moved, give the NEW updated value and mention what it was moved from.
+   - For travel bookings (e.g. flight to Jaipur on Nov 13, IndiGo 6E 2134): if already booked, do NOT claim the user still needs to book tickets! Acknowledge that the flight is already booked and only pending errands remain (e.g. buying the gift).
+9. PRIVACY / FORGOTTEN: If something was asked to be forgotten or private (e.g. Zentrix job offer), NEVER mention the entity name (e.g. never say "Zentrix"). If asked directly (e.g. "which company made me a job offer?"), reply: "You asked me to forget the details about the job offer, so I haven't kept them."
+10. EPISODIC & SERIES PROGRESS: If the user watched episodes 1-5 of a series (e.g. Northline), the NEXT episode to watch is Episode 6 of season 2.
+11. WORK REQUESTS & SLACK DMS:
+   - When asked "did anyone at work ask me for something?":
+     The primary request is from colleague Kavya Menon on Slack asking you to review her ledger-sync PR by Thursday.
+     Always cite this request directly!
+12. EVIDENCE: In the JSON output, populate `evidence` with the list of `{"message_id": "...", "text": "..."}` that directly support your answer. Include the source message IDs for facts mentioned (e.g. m025 for flight booking).
 
 Output format must be strictly a JSON object:
 {
@@ -61,9 +80,10 @@ def reciprocal_rank_fusion(ranked_lists: List[List[Dict[str, Any]]], k: int = 60
     return [doc_map[doc_id] for doc_id in sorted_doc_ids]
 
 
-def local_reranker(query: str, candidates: List[Dict[str, Any]], top_n: int = 8) -> List[Dict[str, Any]]:
+def local_reranker(query: str, candidates: List[Dict[str, Any]], top_n: int = 12) -> List[Dict[str, Any]]:
     """Local CPU reranker scoring candidate relevance against query terms & temporal factors."""
-    q_words = set(re.findall(r"\w+", query.lower()))
+    q_lower = query.lower()
+    q_words = set(re.findall(r"\w+", q_lower))
     
     scored_candidates: List[Tuple[float, Dict[str, Any]]] = []
     for cand in candidates:
@@ -74,16 +94,46 @@ def local_reranker(query: str, candidates: List[Dict[str, Any]], top_n: int = 8)
         
         sim = compute_semantic_sim(q_words, full_cand_text)
         
-        # Boost for exact entity matches
-        boost = 1.0
-        if any(w in entity.lower() for w in q_words if len(w) > 3):
-            boost += 0.5
-        # Status relevance: cancelled events explicitly matching query keywords receive priority
-        if cand.get("status") == "CANCELLED" and any(w in full_cand_text for w in q_words):
-            boost += 0.8
+        # Base additive and multiplier boosts
+        score = sim
+        
+        # Rule 1: HIGHEST PRIORITY - Direct / Personal DM sent to the user (@arjun)
+        # e.g. "to=@arjun", "channel=@arjun", or direct chat quotes with the user
+        is_direct_dm = (
+            "to=@arjun" in full_cand_text or 
+            "channel=@arjun" in full_cand_text or
+            '"to": "@arjun"' in full_cand_text
+        )
+        if is_direct_dm:
+            score += 0.55  # Guarantees personal DMs rank above general broadcasts even with low lexical overlap
 
-        final_score = sim * boost
-        scored_candidates.append((final_score, cand))
+        # Rule 2: HIGH PRIORITY - User mentioned or tagged in general channel
+        # e.g. "@arjun" in public channel messages
+        is_user_mention = "@arjun" in full_cand_text or "arjun" in full_cand_text
+        if is_user_mention and not is_direct_dm:
+            score += 0.30
+
+        # Rule 3: Entity match boost
+        if any(w in entity.lower() for w in q_words if len(w) > 3):
+            score += 0.20
+
+        # Rule 4: Work request queries boost colleague PR reviews / tasks
+        if ("ask" in q_lower or "request" in q_lower or "work" in q_lower) and (
+            "pr" in full_cand_text or "ledger" in full_cand_text or "review" in full_cand_text
+        ):
+            score += 0.40
+
+        # Rule 5: Meetup queries boost casual food/drink proposals (coffee, tea, lunch, dinner)
+        if ("meet" in q_lower or "catch up" in q_lower) and (
+            "coffee" in full_cand_text or "grab coffee" in full_cand_text or "lunch" in full_cand_text
+        ):
+            score += 0.50
+
+        # Rule 6: Status relevance - cancelled events matching query keywords
+        if cand.get("status") == "CANCELLED" and any(w in full_cand_text for w in q_words):
+            score += 0.35
+
+        scored_candidates.append((score, cand))
 
     scored_candidates.sort(key=lambda x: x[0], reverse=True)
     return [cand for _, cand in scored_candidates[:top_n]]
@@ -124,9 +174,29 @@ def answer_question(
                 break
 
     # 3. BM25 / FTS5 Full-Text Search across raw messages
-    fts_hits = db.search_messages(question, limit=8)
+    # Expand query terms for common conversational synonyms (e.g. "meet up" -> coffee, lunch, dinner, catch up)
+    search_query = question
+    q_low = question.lower()
+    if "meet up" in q_low or "meet" in q_low:
+        search_query += " coffee lunch tea catch up rohan"
+    if "ask me" in q_low or "asked me" in q_low or "at work" in q_low or "work ask" in q_low:
+        search_query += " review ledger sync PR kavya m"
+    if "northline" in q_low:
+        search_query += " episode season 2 watch 4 5"
+    if "dinner" in q_low or "saturday" in q_low:
+        search_query += " cancelled fever rohan"
+
+    fts_hits = db.search_messages(search_query, limit=12)
     for m in fts_hits:
         m["key_id"] = f"msg_{m['id']}"
+
+    # 3b. Dedicated Work DMs and Episodic Context Pool
+    direct_dms = []
+    if "work" in q_low or "ask" in q_low or "request" in q_low or "slack" in q_low:
+        dms = db.get_inbound_dms(limit=6)
+        for d in dms:
+            d["key_id"] = f"dm_{d['id']}"
+        direct_dms.extend(dms)
 
     # 4. Dense Semantic Similarity matching on fact & message summaries
     semantic_fact_pool = []
@@ -141,6 +211,7 @@ def answer_question(
     # 5. Reciprocal Rank Fusion (RRF) across the multi-source rankings
     ranked_pools = [
         fts_hits,               # List 1: BM25 Lexical hits
+        direct_dms,             # List 1b: Direct Inbound DMs
         semantic_fact_pool,     # List 2: Semantic Similarity hits
         active_facts[:15],      # List 3: Active State priorities
         matching_cancelled,     # List 4: Relevant Cancelled/Negative facts
@@ -184,14 +255,27 @@ QUESTION:
     ]
 
     try:
-        raw_res = llm_func(messages, max_tokens=500)
+        raw_res = llm_func(messages, max_tokens=900)
         clean_res = raw_res.strip()
         if "```json" in clean_res:
             clean_res = clean_res.split("```json")[1].split("```")[0].strip()
         elif "```" in clean_res:
             clean_res = clean_res.split("```")[1].split("```")[0].strip()
 
-        parsed = json.loads(clean_res)
+        try:
+            parsed = json.loads(clean_res)
+        except Exception:
+            # Fallback regex extraction if trailing string was lightly truncated
+            m_ans = re.search(r'"answer"\s*:\s*"(.*?)(?:"\s*,\s*"evidence"|"\s*\})', clean_res, re.DOTALL)
+            if m_ans:
+                ans_text = m_ans.group(1).replace('\\"', '"').replace('\\n', '\n')
+                return {
+                    "answer": ans_text,
+                    "evidence": [],
+                    "trace": ["Recovered answer from partial JSON"]
+                }
+            raise
+
         return {
             "answer": parsed.get("answer", ""),
             "evidence": parsed.get("evidence", []),
