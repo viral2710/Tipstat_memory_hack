@@ -132,8 +132,15 @@ NEW INCOMING MESSAGE CONTENT:
         if extraction.forgotten_keywords:
             db.mark_forgotten(extraction.forgotten_keywords)
 
-        # Insert new facts
+        # Insert new facts with parent/causal linking
         for fact in extraction.new_facts:
+            # Find parent fact for entity lineage if one exists
+            parent_id = None
+            for af in active_facts:
+                if fact.entity.lower() in af["entity"].lower() or af["entity"].lower() in fact.entity.lower():
+                    parent_id = af["id"]
+                    break
+
             db.add_fact(
                 entity=fact.entity,
                 fact_type=fact.fact_type,
@@ -144,7 +151,8 @@ NEW INCOMING MESSAGE CONTENT:
                 importance=fact.importance,
                 date_referenced=fact.date_referenced,
                 speaker=fact.speaker,
-                status="ACTIVE"
+                status="ACTIVE",
+                parent_fact_id=parent_id
             )
     except Exception:
         # Fallback: ensure message ingestion does not crash

@@ -111,6 +111,18 @@ def answer_question(
         if any(w in cand_str for w in q_tokens if len(w) > 2):
             matching_cancelled.append(f)
 
+    # 2b. Lineage DAG walk for relationship/history queries (e.g. "how did we get here with X", "why did X happen")
+    lineage_facts = []
+    if any(phrase in question.lower() for phrase in ["how did", "how come", "why did", "history of", "relationship with", "point with"]):
+        for entity_cand in active_facts:
+            ent = entity_cand.get("entity", "")
+            if ent and ent.lower() in question.lower():
+                lineage = db.trace_entity_lineage(ent)
+                for lf in lineage:
+                    lf["key_id"] = f"fact_lineage_{lf['id']}"
+                lineage_facts.extend(lineage)
+                break
+
     # 3. BM25 / FTS5 Full-Text Search across raw messages
     fts_hits = db.search_messages(question, limit=8)
     for m in fts_hits:
@@ -131,7 +143,8 @@ def answer_question(
         fts_hits,               # List 1: BM25 Lexical hits
         semantic_fact_pool,     # List 2: Semantic Similarity hits
         active_facts[:15],      # List 3: Active State priorities
-        matching_cancelled      # List 4: Relevant Cancelled/Negative facts
+        matching_cancelled,     # List 4: Relevant Cancelled/Negative facts
+        lineage_facts           # List 5: Causality & History DAG walk
     ]
     fused_candidates = reciprocal_rank_fusion(ranked_pools, k=60)
 

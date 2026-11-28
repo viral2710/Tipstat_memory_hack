@@ -42,7 +42,7 @@ class MemoryDatabase:
             );
         """)
 
-        # 3. Structured Facts & Entity Store with Provenance and Status
+        # 3. Structured Facts & Entity Store with Provenance, Status, and Lineage DAG
         cur.execute("""
             CREATE TABLE IF NOT EXISTS facts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -57,11 +57,16 @@ class MemoryDatabase:
                 created_at_ts TEXT NOT NULL,
                 status TEXT DEFAULT 'ACTIVE', -- 'ACTIVE', 'SUPERSEDED', 'CANCELLED', 'FORGOTTEN'
                 cancellation_reason TEXT,
-                superseded_by INTEGER
+                superseded_by INTEGER,
+                parent_fact_id INTEGER,
+                caused_by_fact_id INTEGER,
+                FOREIGN KEY(parent_fact_id) REFERENCES facts(id),
+                FOREIGN KEY(caused_by_fact_id) REFERENCES facts(id)
             );
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_facts_status ON facts(status);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_facts_entity ON facts(entity);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_facts_parent ON facts(parent_fact_id);")
         self.conn.commit()
 
     def reset(self) -> None:
@@ -95,23 +100,54 @@ class MemoryDatabase:
         speaker: str = "user",
         status: str = "ACTIVE",
         cancellation_reason: str | None = None,
-        superseded_by: int | None = None
+        superseded_by: int | None = None,
+        parent_fact_id: int | None = None,
+        caused_by_fact_id: int | None = None
     ) -> int:
         cur = self.conn.cursor()
         cur.execute("""
             INSERT INTO facts (
                 entity, fact_type, summary, context_or_reason, importance,
                 date_referenced, speaker, source_message_id, created_at_ts, status,
-                cancellation_reason, superseded_by
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cancellation_reason, superseded_by, parent_fact_id, caused_by_fact_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             entity, fact_type, summary, context_or_reason, importance,
             date_referenced, speaker, source_message_id, created_at_ts, status,
-            cancellation_reason, superseded_by
+            cancellation_reason, superseded_by, parent_fact_id, caused_by_fact_id
         ))
         fact_id = cur.lastrowid
         self.conn.commit()
         return fact_id
+
+    def trace_entity_lineage(self, entity_keyword: str, max_depth: int = 10) -> List[Dict[str, Any]]:
+        """Walk the causality and history DAG for an entity using a recursive CTE."""
+        cur = self.conn.cursor()
+        cur.execute("""
+            WITH RECURSIVE lineage AS (
+                -- Anchor member: start from matching facts for the entity
+                SELECT id, entity, fact_type, summary, context_or_reason, speaker,
+                       source_message_id, created_at_ts, status, parent_fact_id, caused_by_fact_id,
+                       0 AS level
+                FROM facts
+                WHERE lower(entity) LIKE ? AND status != 'FORGOTTEN'
+
+                UNION ALL
+
+                -- Recursive member: traverse parents and causal links
+                SELECT f.id, f.entity, f.fact_type, f.summary, f.context_or_reason, f.speaker,
+                       f.source_message_id, f.created_at_ts, f.status, f.parent_fact_id, f.caused_by_fact_id,
+                       l.level + 1
+                FROM facts f
+                JOIN lineage l ON f.id = l.parent_fact_id OR f.id = l.caused_by_fact_id
+                WHERE l.level < ? AND f.status != 'FORGOTTEN'
+            )
+            SELECT DISTINCT id, entity, fact_type, summary, context_or_reason, speaker,
+                            source_message_id, created_at_ts, status, level
+            FROM lineage
+            ORDER BY created_at_ts ASC;
+        """, (f"%{entity_keyword.lower().strip()}%", max_depth))
+        return [dict(row) for row in cur.fetchall()]
 
     def mark_superseded(self, keywords: List[str], newer_fact_id: int | None = None) -> int:
         """Mark facts matching entity keywords as SUPERSEDED."""

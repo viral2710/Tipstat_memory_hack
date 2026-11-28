@@ -31,7 +31,8 @@ We use a **Hybrid SQLite + Time-Aware Provenance Index** with three tightly coup
    - Embeds message summaries and structured facts into a lightweight dense vector index using an in-process embedding model (`fastembed` / `all-MiniLM-L6-v2` on CPU).
    - Enables semantic concept matching (e.g., matching *"where am I flying?"* to *"trip to Delhi for Priya's wedding"*).
 3. **Structured Knowledge & Entity Store (`facts`)**:
-   - Tracks `id`, `entity`, `fact_type`, `summary`, `context_or_reason`, `speaker`, `source_message_id`, `created_at_ts`, `status` (`ACTIVE`, `SUPERSEDED`, `CANCELLED`, `FORGOTTEN`), `cancellation_reason`, `superseded_by`.
+   - Tracks `id`, `entity`, `fact_type`, `summary`, `context_or_reason`, `speaker`, `source_message_id`, `created_at_ts`, `status` (`ACTIVE`, `SUPERSEDED`, `CANCELLED`, `FORGOTTEN`), `cancellation_reason`, `superseded_by`, `parent_fact_id`, `caused_by_fact_id`.
+   - Forms a **Directed Acyclic Graph (DAG)** of personal history and relational progression.
    - Runs locally in SQLite with zero network overhead.
 
 ## 4. Recall Pipeline: Multi-Source Retrieval, RRF & Local Reranking
@@ -42,13 +43,15 @@ Query -> [BM25 Lexical Search]          \
       -> [Dense Semantic Search]         --> Reciprocal Rank Fusion (RRF) -> Local Cross-Encoder Reranker -> Top Context -> Single LLM Call
       -> [ACTIVE Facts Filter]           /
       -> [CANCELLED Facts Match]        /
+      -> [Lineage DAG Walk (Recursive)]/
 ```
 
-1. **Multi-Source Retrieval**:
+1. **Multi-Source Retrieval & Lineage Walking**:
    - **BM25 Search**: Scores exact keyword hits from raw messages and summaries.
    - **Semantic Search**: Computes cosine similarity of the query against dense fact/summary embeddings.
    - **Active State Retrieval**: Fetches all current `ACTIVE` facts for the persona.
    - **Cancelled State Matching**: Filters `CANCELLED` and `SUPERSEDED` facts whose entity/keywords overlap with the query.
+   - **Lineage DAG Walk**: For relationship or causality questions ("how did we get here with X", "why did X happen"), a recursive CTE walks `parent_fact_id` and `caused_by_fact_id` to assemble the full chronological chain of events.
 2. **Reciprocal Rank Fusion (RRF)**:
    - Combines rankings from lexical (BM25) and dense semantic retrievers using standard RRF:
      $$RRF(d) = \sum_{m \in M} \frac{1}{k + r_m(d)}$$ (with constant $k=60$).
