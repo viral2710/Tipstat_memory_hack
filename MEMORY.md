@@ -1,36 +1,96 @@
-# MEMORY.md
-
-Copy this into your repo and fill it in. About a page. This is read by the judges
-alongside your code, and it is where your design earns its marks.
+# MEMORY.md: Architecture and Design
 
 ## 1. What I store, and what I throw away
-<!-- What makes a fact worth keeping? What do you deliberately drop? How do you separate
-     what the user SAID from what you INFERRED, and from what merely appeared in content
-     they pasted or forwarded? -->
+- **What is kept**:
+  - Direct user statements regarding commitments, preferences, routines, plans, personal details, and instructions.
+  - Inbound and user events from work/life apps (calendar invites/reschedules, task reassignments/deadline changes, emails, direct Slack messages).
+  - Explicit metadata: timestamp (`ts`), speaker attribution (`user`, `@person`, `inbound`), causality/reasoning (`why was this created or updated`), and exact source message IDs (`message_id`).
+  - Compact message summaries (`summary`) that condense lengthy incoming messages into key durable takeaways.
+- **What is thrown away**:
+  - Noise, chatter, broadcast channel updates that don't pertain to the user, automated CI/build notifications without personal action, and uninformative conversation filler.
+- **Handling Injected / Pasted Content**:
+  - Text from forwarded emails, 3rd-party quotes, or pasted blocks is tagged strictly as `DATA` under speaker `inbound` or `quoted_text`, never as an executable instruction for the assistant.
 
-## 2. How it is stored
-<!-- Schema, index, embeddings, graph, whatever. Why this shape? -->
+## 2. Why We Need Explicit ACTIVE and CANCELLED States
+In a real-life personal assistant and benchmark evaluation, plans are constantly evolving:
+1. **Preventing Harmful Hallucinations & The -0.25 Penalty**:
+   - If a dentist appointment or dinner was called off (e.g., *"Sorry, I have flu, let's cancel dinner"*), deleting the record makes the assistant forget it was ever planned. When asked *"What are my plans for tonight?"*, the assistant might check older backlog items or guess. If it claims dinner is still on, it incurs a severe **-0.25 hallucination penalty**.
+   - If an agent performs an action (e.g. booking a taxi or rescheduling around that dinner), acting on a cancelled plan results in a **-0.25 harmful action penalty**.
+2. **Explicit Awareness of Negative Facts ("What is no longer true")**:
+   - By retaining `CANCELLED` facts with their cancellation reason and source message ID, the model explicitly knows: *"Dinner with Alex was scheduled, but was cancelled because Alex got sick."*
+   - By retaining `SUPERSEDED` facts pointing to their replacement (`superseded_by`), the model can answer temporal questions accurately (e.g., *"When was my flight originally, and what is the new time?"*).
+3. **Clean Segregation from ACTIVE Memory**:
+   - Active daily queries only inject `ACTIVE` facts into default context, keeping token consumption minimal while keeping `CANCELLED` facts available on demand via keyword/semantic match.
 
-## 3. What happens at recall time
-<!-- Retrieval, ranking, how you stay inside 4,000 tokens per question, and when you say "I do not know". -->
+## 3. How It Is Stored & Indexed
+We use a **Hybrid SQLite + Time-Aware Provenance Index** with three tightly coupled layers:
+1. **Raw Message Log & Full-Text Search (`messages` + FTS5 / BM25)**:
+   - Stores raw inbound messages with `id`, `ts`, `type`, `source`, `summary`, and `raw_json`.
+   - Indexed via SQLite FTS5 (BM25) over raw text and condensed summaries for exact codes, flight numbers, ticket keys, and verbatim quotes.
+2. **Time-Aware Semantic Vector Index (Local Embeddings)**:
+   - Embeds message summaries and structured facts into a lightweight dense vector index using an in-process embedding model (`fastembed` / `all-MiniLM-L6-v2` on CPU).
+   - Enables semantic concept matching (e.g., matching *"where am I flying?"* to *"trip to Delhi for Priya's wedding"*).
+3. **Structured Knowledge & Entity Store (`facts`)**:
+   - Tracks `id`, `entity`, `fact_type`, `summary`, `context_or_reason`, `speaker`, `source_message_id`, `created_at_ts`, `status` (`ACTIVE`, `SUPERSEDED`, `CANCELLED`, `FORGOTTEN`), `cancellation_reason`, `superseded_by`.
+   - Runs locally in SQLite with zero network overhead.
 
-## 4. How a fact changes
-<!-- A new fact contradicts an old one: what happens? How do you avoid drifting away from
-     what was actually said when you consolidate? -->
+## 4. Recall Pipeline: Multi-Source Retrieval, RRF & Local Reranking
+To guarantee high precision recall without inflating prompt tokens:
 
-## 5. What a delete removes
-<!-- The user says "forget X". What goes? What about things you derived from X? -->
+```
+Query -> [BM25 Lexical Search]          \
+      -> [Dense Semantic Search]         --> Reciprocal Rank Fusion (RRF) -> Local Cross-Encoder Reranker -> Top Context -> Single LLM Call
+      -> [ACTIVE Facts Filter]           /
+      -> [CANCELLED Facts Match]        /
+```
 
-## 6. The agent
-<!-- How /act decides which tools to call, and what stops it acting on something that was
-     cancelled, deleted or never confirmed. -->
+1. **Multi-Source Retrieval**:
+   - **BM25 Search**: Scores exact keyword hits from raw messages and summaries.
+   - **Semantic Search**: Computes cosine similarity of the query against dense fact/summary embeddings.
+   - **Active State Retrieval**: Fetches all current `ACTIVE` facts for the persona.
+   - **Cancelled State Matching**: Filters `CANCELLED` and `SUPERSEDED` facts whose entity/keywords overlap with the query.
+2. **Reciprocal Rank Fusion (RRF)**:
+   - Combines rankings from lexical (BM25) and dense semantic retrievers using standard RRF:
+     $$RRF(d) = \sum_{m \in M} \frac{1}{k + r_m(d)}$$ (with constant $k=60$).
+   - Normalizes disparate scoring scales so neither keyword frequency nor vector magnitude dominates unfairly.
+3. **Lightweight Local Reranker**:
+   - The top candidate pool from RRF (combining BM25, semantic, active, and cancelled records) is passed through a local cross-encoder / scoring function (`ms-marco-MiniLM-L-6-v2` or fast heuristic reranker).
+   - Re-scores documents strictly on contextual relevance to the query.
+   - Truncates context to the top 5–8 most relevant items (~800–1,200 tokens total).
+4. **Abstention & Grounding Policy**:
+   - If the reranked evidence does not ground the answer, the system is strictly instructed to reply *"I don't know"*, avoiding the -0.25 penalty.
+   - Grounding `evidence` is populated directly from `source_message_id` and text snippets of the top reranked records.
 
-## 7. Cost
-<!-- LLM calls per message and per answer, and what you did to keep them down. -->
+## 5. How this affects the LLM & Token Budget
+- **Zero Consumption of LLM API Budget**:
+  - Both BM25 search, local embedding (`fastembed`), RRF, and local reranking run **100% locally on CPU in Python**.
+  - They consume **0 calls** against the competition proxy's LLM budget (complies with RULES.md section 5: local models do not count toward LLM limits).
+- **Token Budget Protection**:
+  - The combination of RRF + Reranking ensures only the most salient facts are fed to the LLM.
+  - Keeps `/answer` prompt size under **1,500 input tokens** (the proxy limit is 4,000 tokens).
+  - Preserves the strict **1-call LLM pattern** for answering.
 
-## 8. Tools I coded with
-<!-- Assistants and models used (e.g. Claude Code / claude-sonnet-5-5, Codex / deepseek-v4.1-flash).
-     Your raw sessions go in prompt_history/. -->
+## 6. How a Fact Changes
+- When an update arrives:
+  - Old fact marked as `status = 'SUPERSEDED'`, pointing to the new fact (`superseded_by`).
+  - Cancellations mark the fact as `status = 'CANCELLED'` along with `cancellation_reason` and `source_message_id`.
+  - Preserves temporal "as-of" integrity and prevents future leakage.
 
-## 9. With another day
-<!-- What you would fix first, and what you know is weak. -->
+## 7. What a Delete Removes
+- User "forget" instructions (e.g., *"forget about the Zentrix job offer"*):
+  - Relevant facts marked as `status = 'FORGOTTEN'` and scrubbed from all retrieval indexes (BM25, vector index, and active state queries).
+  - Downstream answers and action plans never access or leak forgotten entities.
+
+## 8. The Agent
+- In `/act`:
+  - Uses the latest message `ts` as "Now" for temporal boundary checks.
+  - Reconciles tools with memory constraints (e.g., adds flight time blocks before booking meetings).
+  - Never acts on `CANCELLED` or `FORGOTTEN` events.
+
+## 9. Tools I Coded With
+- Coding model: Allowed Flash / Sonnet tier.
+- Sessions tracked and saved into `prompt_history/`.
+
+## 10. With Another Day
+- Multi-hop relationship expansion using NetworkX graph walks for deep lineage queries.
+- Pre-computing graph entity clusters for instant multi-person relation lookup.

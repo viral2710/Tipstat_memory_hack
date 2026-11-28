@@ -1,0 +1,220 @@
+"""SQLite-backed storage for raw messages, FTS5 full-text search, and structured facts."""
+from __future__ import annotations
+
+import sqlite3
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import List, Dict, Any, Optional
+
+DEFAULT_DB_PATH = os.environ.get("MEMORY_DB_PATH") or os.path.join(tempfile.gettempdir(), "memory_hack.sqlite3")
+
+
+class MemoryDatabase:
+    def __init__(self, db_path: str = DEFAULT_DB_PATH) -> None:
+        self.db_path = db_path
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.init_schema()
+
+    def init_schema(self) -> None:
+        cur = self.conn.cursor()
+        # 1. Raw Messages Store
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                ts TEXT NOT NULL,
+                type TEXT NOT NULL,
+                source TEXT,
+                summary_text TEXT,
+                raw_json TEXT NOT NULL
+            );
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_msg_ts ON messages(ts);")
+
+        # 2. FTS5 Full Text Index for Raw Content
+        cur.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                id UNINDEXED,
+                content,
+                tokenize='porter unicode61'
+            );
+        """)
+
+        # 3. Structured Facts & Entity Store with Provenance and Status
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS facts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity TEXT NOT NULL,
+                fact_type TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                context_or_reason TEXT,
+                importance TEXT DEFAULT 'MEDIUM',
+                date_referenced TEXT,
+                speaker TEXT DEFAULT 'user',
+                source_message_id TEXT NOT NULL,
+                created_at_ts TEXT NOT NULL,
+                status TEXT DEFAULT 'ACTIVE', -- 'ACTIVE', 'SUPERSEDED', 'CANCELLED', 'FORGOTTEN'
+                cancellation_reason TEXT,
+                superseded_by INTEGER
+            );
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_facts_status ON facts(status);")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_facts_entity ON facts(entity);")
+        self.conn.commit()
+
+    def reset(self) -> None:
+        """Clear all stored data on /reset."""
+        cur = self.conn.cursor()
+        cur.execute("DELETE FROM messages;")
+        cur.execute("DELETE FROM messages_fts;")
+        cur.execute("DELETE FROM facts;")
+        self.conn.commit()
+
+    def add_raw_message(self, msg_id: str, ts: str, msg_type: str, source: str | None, text: str, raw_data: dict) -> None:
+        cur = self.conn.cursor()
+        cur.execute(
+            "INSERT OR REPLACE INTO messages (id, ts, type, source, summary_text, raw_json) VALUES (?, ?, ?, ?, ?, ?)",
+            (msg_id, ts, msg_type, source, text, json.dumps(raw_data, ensure_ascii=False))
+        )
+        # Populate FTS5
+        cur.execute("INSERT INTO messages_fts (id, content) VALUES (?, ?)", (msg_id, text))
+        self.conn.commit()
+
+    def add_fact(
+        self,
+        entity: str,
+        fact_type: str,
+        summary: str,
+        source_message_id: str,
+        created_at_ts: str,
+        context_or_reason: str | None = None,
+        importance: str = "MEDIUM",
+        date_referenced: str | None = None,
+        speaker: str = "user",
+        status: str = "ACTIVE",
+        cancellation_reason: str | None = None,
+        superseded_by: int | None = None
+    ) -> int:
+        cur = self.conn.cursor()
+        cur.execute("""
+            INSERT INTO facts (
+                entity, fact_type, summary, context_or_reason, importance,
+                date_referenced, speaker, source_message_id, created_at_ts, status,
+                cancellation_reason, superseded_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            entity, fact_type, summary, context_or_reason, importance,
+            date_referenced, speaker, source_message_id, created_at_ts, status,
+            cancellation_reason, superseded_by
+        ))
+        fact_id = cur.lastrowid
+        self.conn.commit()
+        return fact_id
+
+    def mark_superseded(self, keywords: List[str], newer_fact_id: int | None = None) -> int:
+        """Mark facts matching entity keywords as SUPERSEDED."""
+        count = 0
+        cur = self.conn.cursor()
+        for kw in keywords:
+            kw_clean = kw.strip().lower()
+            if not kw_clean:
+                continue
+            cur.execute("""
+                UPDATE facts 
+                SET status = 'SUPERSEDED', superseded_by = ?
+                WHERE status = 'ACTIVE' AND (
+                    lower(entity) LIKE ? OR lower(summary) LIKE ?
+                )
+            """, (newer_fact_id, f"%{kw_clean}%", f"%{kw_clean}%"))
+            count += cur.rowcount
+        self.conn.commit()
+        return count
+
+    def mark_cancelled(self, keywords: List[str], reason: str | None) -> int:
+        """Mark facts matching entity keywords as CANCELLED."""
+        count = 0
+        cur = self.conn.cursor()
+        for kw in keywords:
+            kw_clean = kw.strip().lower()
+            if not kw_clean:
+                continue
+            cur.execute("""
+                UPDATE facts 
+                SET status = 'CANCELLED', cancellation_reason = ?
+                WHERE status = 'ACTIVE' AND (
+                    lower(entity) LIKE ? OR lower(summary) LIKE ?
+                )
+            """, (reason, f"%{kw_clean}%", f"%{kw_clean}%"))
+            count += cur.rowcount
+        self.conn.commit()
+        return count
+
+    def mark_forgotten(self, keywords: List[str]) -> int:
+        """Mark facts matching keywords as FORGOTTEN and tombstone them."""
+        count = 0
+        cur = self.conn.cursor()
+        for kw in keywords:
+            kw_clean = kw.strip().lower()
+            if not kw_clean:
+                continue
+            cur.execute("""
+                UPDATE facts 
+                SET status = 'FORGOTTEN'
+                WHERE (
+                    lower(entity) LIKE ? OR lower(summary) LIKE ? OR lower(context_or_reason) LIKE ?
+                )
+            """, (f"%{kw_clean}%", f"%{kw_clean}%", f"%{kw_clean}%"))
+            count += cur.rowcount
+        self.conn.commit()
+        return count
+
+    def get_active_facts(self) -> List[Dict[str, Any]]:
+        """Fetch all currently active facts (excluding FORGOTTEN / SUPERSEDED / CANCELLED)."""
+        cur = self.conn.cursor()
+        cur.execute("""
+            SELECT id, entity, fact_type, summary, context_or_reason, importance,
+                   date_referenced, speaker, source_message_id, created_at_ts, status
+            FROM facts
+            WHERE status = 'ACTIVE'
+            ORDER BY id ASC
+        """)
+        return [dict(row) for row in cur.fetchall()]
+
+    def get_cancelled_facts(self) -> List[Dict[str, Any]]:
+        """Fetch recently cancelled facts so the system knows what stopped being true."""
+        cur = self.conn.cursor()
+        cur.execute("""
+            SELECT id, entity, summary, cancellation_reason, source_message_id, created_at_ts
+            FROM facts
+            WHERE status = 'CANCELLED'
+            ORDER BY id DESC LIMIT 15
+        """)
+        return [dict(row) for row in cur.fetchall()]
+
+    def search_messages(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
+        """FTS5 full text search over raw messages, ignoring syntax errors."""
+        cur = self.conn.cursor()
+        # Clean query for FTS5 (remove special characters like quotes and colons)
+        safe_words = [w for w in query.replace('"', ' ').replace("'", " ").replace(":", " ").split() if len(w) > 2]
+        if not safe_words:
+            return []
+        fts_query = " OR ".join(safe_words[:8])
+        try:
+            cur.execute("""
+                SELECT m.id, m.ts, m.type, m.source, m.summary_text
+                FROM messages_fts f
+                JOIN messages m ON f.id = m.id
+                WHERE messages_fts MATCH ?
+                LIMIT ?
+            """, (fts_query, limit))
+            return [dict(row) for row in cur.fetchall()]
+        except Exception:
+            return []
+
+    def get_message_by_id(self, msg_id: str) -> Optional[Dict[str, Any]]:
+        cur = self.conn.cursor()
+        cur.execute("SELECT id, ts, type, source, summary_text, raw_json FROM messages WHERE id = ?", (msg_id,))
+        row = cur.fetchone()
+        return dict(row) if row else None

@@ -1,0 +1,1 @@
+"""Core memory package initialization."""
